@@ -72,19 +72,22 @@ function leadIsBusy(status: string): boolean {
   return status === "busy" || status === "retry"
 }
 
-/** Schedule one trailing re-check after a cooldown skip. */
+type RetryClaim = Pick<PendingLeadWake, "leadSessionID" | "lastWakeAt">
+
+/** Schedule one trailing re-check per team. */
 function scheduleCooldownRetry(
   client: PluginClient,
   db: Database,
   teamId: string,
   options: WakeLeadOptions,
   delayMs: number,
+  retry?: RetryClaim,
 ): void {
   const state = stateFor(db)
   if (state.timers.has(teamId)) return
   const timer = setTimeout(() => {
     state.timers.delete(teamId)
-    wakeLeadIfPending(client, db, teamId, options).catch((err) => {
+    attemptWake(client, db, teamId, options, retry).catch((err) => {
       log(`wake:retry:failed team=${teamId} err=${err instanceof Error ? err.message : String(err)}`)
     })
   }, Math.max(0, delayMs))
@@ -111,6 +114,16 @@ export async function wakeLeadIfPending(
   teamId: string,
   options: WakeLeadOptions = {},
 ): Promise<boolean> {
+  return attemptWake(client, db, teamId, options)
+}
+
+async function attemptWake(
+  client: PluginClient,
+  db: Database,
+  teamId: string,
+  options: WakeLeadOptions,
+  retry?: RetryClaim,
+): Promise<boolean> {
   const state = stateFor(db)
   if (state.inFlight.has(teamId)) return false
 
@@ -120,11 +133,13 @@ export async function wakeLeadIfPending(
     return false
   }
 
+  if (retry && (retry.leadSessionID !== before.leadSessionID || retry.lastWakeAt !== before.lastWakeAt)) return false
+
   const cooldownMs = options.cooldownMs ?? WAKE_COOLDOWN_MS
   const now = Date.now()
   if (!options.force && now - before.lastWakeAt < cooldownMs) {
     const remaining = cooldownMs - (now - before.lastWakeAt)
-    scheduleCooldownRetry(client, db, teamId, options, remaining)
+    scheduleCooldownRetry(client, db, teamId, options, remaining, retry)
     log(`wake:skip team=${teamId} reason=cooldown retryIn=${remaining}ms`)
     return false
   }
@@ -165,18 +180,31 @@ export async function wakeLeadIfPending(
     // The in-flight set is local to one connection. Another worktree can
     // win the cooldown while we await selection, or between our last read
     // and this write. Claim and check eligibility in one SQLite statement.
-    const claimedAt = Date.now()
-    const claim = db.run(
-      `UPDATE team SET last_wake_at = ?
-       WHERE id = ? AND status = 'active' AND lead_session_id = ?
-         AND (? = 1 OR (last_wake_at = ? AND lead_status NOT IN ('busy', 'retry')))
-         AND EXISTS (
-           SELECT 1 FROM team_message
-           WHERE team_id = team.id AND to_name = 'lead' AND read = 0 AND delivered = 0
-             AND wake_suppressed = 0
-         )`,
-      [claimedAt, teamId, after.leadSessionID, options.force ? 1 : 0, before.lastWakeAt],
-    )
+    const claimedAt = Math.max(Date.now(), before.lastWakeAt + 1)
+    let claim: ReturnType<Database["run"]>
+    try {
+      claim = db.run(
+        `UPDATE team SET last_wake_at = ?
+         WHERE id = ? AND status = 'active' AND lead_session_id = ?
+           AND (? = 1 OR last_wake_at = ?)
+           AND (? = 1 OR lead_status NOT IN ('busy', 'retry'))
+           AND EXISTS (
+             SELECT 1 FROM team_message
+             WHERE team_id = team.id AND to_name = 'lead' AND read = 0 AND delivered = 0
+               AND wake_suppressed = 0
+           )`,
+        [claimedAt, teamId, after.leadSessionID, options.force && !retry ? 1 : 0, before.lastWakeAt, options.force ? 1 : 0],
+      )
+    } catch (error) {
+      // A busy writer prevented the claim. No prompt has been submitted yet.
+      const busy = error instanceof Error && (
+        ("code" in error && error.code === "SQLITE_BUSY") ||
+        ("errcode" in error && error.errcode === 5)
+      )
+      if (!busy || retry) throw error
+      scheduleCooldownRetry(client, db, teamId, options, Math.max(10, cooldownMs), before)
+      return false
+    }
     // The winner owns this batch. Only a fresh cooldown skip should
     // schedule a trailing wake, not a lost race for the same message.
     if (claim.changes === 0) return false
@@ -193,7 +221,15 @@ export async function wakeLeadIfPending(
       synthetic: true,
       ...(selection.agent ? { agent: selection.agent } : {}),
       ...(selection.model ? { model: selection.model } : {}),
-    }).catch((err) => {
+    }).catch((err: unknown) => {
+      // Retry one explicit rejection. A timeout may already have queued the
+      // prompt, so never infer rejection from a message or transport error.
+      if (!retry && states.get(db) === state && err instanceof Error && "status" in err && err.status === 429) {
+        scheduleCooldownRetry(client, db, teamId, options, Math.max(10, cooldownMs), {
+          leadSessionID: after.leadSessionID,
+          lastWakeAt: claimedAt,
+        })
+      }
       log(`wake:send:failed team=${teamId} err=${err instanceof Error ? err.message : String(err)}`)
     })
     log(`wake:sent team=${teamId} count=${after.count}`)

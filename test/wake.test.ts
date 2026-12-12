@@ -215,6 +215,106 @@ describe("wakeLeadIfPending (issues #48, #57)", () => {
     expect(wakes(deps)[0]!.sessionID).toBe("replacement")
   })
 
+  test("rechecks unseen messages once after an explicit rate limit", async () => {
+    sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "first" })
+    let attempts = 0
+    deps.client.session.promptAsync = async () => {
+      attempts++
+      throw Object.assign(new Error("rate limited"), { status: 429 })
+    }
+    await wakeLeadIfPending(deps.client, deps.db, "t1", { cooldownMs: 10 })
+    await Bun.sleep(90)
+    expect(attempts).toBe(2)
+  })
+
+  test("never retries an ambiguous transport failure", async () => {
+    sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "first" })
+    let attempts = 0
+    deps.client.session.promptAsync = async () => {
+      attempts++
+      throw new Error("timeout after write")
+    }
+    await wakeLeadIfPending(deps.client, deps.db, "t1", { cooldownMs: 10 })
+    await Bun.sleep(60)
+    expect(attempts).toBe(1)
+  })
+
+  test("a late rejection cannot retry over a newer forced wake", async () => {
+    sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "first" })
+    let rejectFirst!: (error: Error) => void
+    let attempts = 0
+    deps.client.session.promptAsync = async () => {
+      if (++attempts === 1) return new Promise((_, reject) => { rejectFirst = reject })
+      return {}
+    }
+    await wakeLeadIfPending(deps.client, deps.db, "t1", { cooldownMs: 10 })
+    await wakeLeadIfPending(deps.client, deps.db, "t1", { force: true })
+    rejectFirst(Object.assign(new Error("rate limited"), { status: 429 }))
+    await Bun.sleep(70)
+    expect(attempts).toBe(2)
+  })
+
+  test("a busy writer at claim time gets one fresh check after unlock", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "ensemble-lock-"))
+    const file = path.join(dir, "ensemble.db")
+    const db = new BunDatabase(file)
+    const writer = new BunDatabase(file)
+    try {
+      db.exec("PRAGMA journal_mode=WAL")
+      db.exec("PRAGMA busy_timeout=1")
+      applyMigrations(db)
+      insertTeam(db, "t1", "my-team", "lead-sess")
+      sendMessage(db, { teamId: "t1", from: "alice", to: "lead", content: "one" })
+      writer.exec("BEGIN IMMEDIATE")
+      expect(await wakeLeadIfPending(deps.client, db, "t1", { cooldownMs: 15 })).toBe(false)
+      expect(wakes(deps)).toHaveLength(0)
+      writer.exec("ROLLBACK")
+      await Bun.sleep(90)
+      expect(wakes(deps)).toHaveLength(1)
+    } finally {
+      writer.close()
+      resetWakeState(db)
+      db.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  for (const change of ["drain", "replace", "reset", "archive"] as const) {
+    test(`rate-limit retry respects ${change}`, async () => {
+      sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "one" })
+      let attempts = 0
+      deps.client.session.promptAsync = async () => {
+        attempts++
+        throw Object.assign(new Error("rate limited"), { status: 429 })
+      }
+      await wakeLeadIfPending(deps.client, deps.db, "t1", { cooldownMs: 10 })
+      if (change === "reset") resetWakeState(deps.db)
+      if (change === "drain") deps.db.run("UPDATE team_message SET delivered = 1")
+      if (change === "replace") deps.db.run("UPDATE team SET lead_session_id = 'next'")
+      if (change === "archive") deps.db.run("UPDATE team SET status = 'archived'")
+      await Bun.sleep(60)
+      expect(attempts).toBe(1)
+    })
+  }
+
+  test("a forced retry loses to another connection during selection", async () => {
+    sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "first" })
+    let lookups = 0
+    let attempts = 0
+    deps.client.session.messages = async () => {
+      if (++lookups === 2) deps.db.run("UPDATE team SET last_wake_at = last_wake_at + 1 WHERE id = 't1'")
+      return { data: [] }
+    }
+    deps.client.session.promptAsync = async () => {
+      attempts++
+      throw Object.assign(new Error("rate limited"), { status: 429 })
+    }
+    await wakeLeadIfPending(deps.client, deps.db, "t1", { cooldownMs: 10, force: true })
+    await Bun.sleep(70)
+    expect(lookups).toBe(2)
+    expect(attempts).toBe(1)
+  })
+
   test("reset invalidates a wake still awaiting selection", async () => {
     sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "first" })
     const pending = wakeLeadIfPending(deps.client, deps.db, "t1")

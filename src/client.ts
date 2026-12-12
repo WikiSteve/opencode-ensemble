@@ -14,7 +14,12 @@ function throwing(fn: SdkMethod): SdkMethod {
   return async (...args: unknown[]) => {
     const result = await fn(...args)
     if (result && typeof result === "object" && "error" in result && result.error !== undefined) {
-      throw new Error(extractError(result.error))
+      const error = new Error(extractError(result.error))
+      const response = "response" in result ? result.response : undefined
+      if (response && typeof response === "object" && "status" in response && typeof response.status === "number") {
+        Object.assign(error, { status: response.status })
+      }
+      throw error
     }
     return result
   }

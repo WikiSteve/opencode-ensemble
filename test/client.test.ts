@@ -40,6 +40,13 @@ describe("wrapThrowingClient", () => {
     expect(result.data?.id).toBe("sess-1")
   })
 
+  test("retains HTTP status on SDK errors for wake admission", async () => {
+    const client = wrapThrowingClient(fakeSDK({
+      "session.promptAsync": async () => ({ error: { message: "busy" }, response: { status: 429 } }),
+    }))
+    await expect(client.session.promptAsync({ sessionID: "s", parts: [] })).rejects.toMatchObject({ status: 429 })
+  })
+
   test("throws when SDK returns error response", async () => {
     const client = wrapThrowingClient(fakeSDK({
       "session.create": async () => ({ error: { message: "bad request" } }),
