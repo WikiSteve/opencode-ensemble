@@ -206,8 +206,8 @@ async function attemptWake(
     } catch (error) {
       // A busy writer prevented the claim. No prompt has been submitted yet.
       const busy = error instanceof Error && (
-        ("code" in error && error.code === "SQLITE_BUSY") ||
-        ("errcode" in error && error.errcode === 5)
+        ("code" in error && typeof error.code === "string" && /^SQLITE_BUSY(?:_SNAPSHOT|_RECOVERY|_TIMEOUT)?$/.test(error.code)) ||
+        ("errcode" in error && typeof error.errcode === "number" && [5, 261, 517, 773].includes(error.errcode))
       )
       if (!busy || retry) throw error
       scheduleCooldownRetry(client, db, teamId, options, Math.max(10, cooldownMs), before)

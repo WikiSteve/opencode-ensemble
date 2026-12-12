@@ -326,6 +326,32 @@ describe("wakeLeadIfPending (issues #48, #57)", () => {
     }
   })
 
+  test("a stale WAL snapshot gets one fresh check after rollback", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "ensemble-lock-"))
+    const file = path.join(dir, "ensemble.db")
+    const db = new BunDatabase(file)
+    const writer = new BunDatabase(file)
+    try {
+      db.exec("PRAGMA journal_mode=WAL")
+      db.exec("PRAGMA busy_timeout=1")
+      applyMigrations(db)
+      insertTeam(db, "t1", "my-team", "lead-sess")
+      sendMessage(db, { teamId: "t1", from: "alice", to: "lead", content: "one" })
+      db.exec("BEGIN; SELECT * FROM team")
+      writer.exec("UPDATE team SET name = name || '2'")
+      expect(await wakeLeadIfPending(deps.client, db, "t1", { cooldownMs: 15 })).toBe(false)
+      expect(wakes(deps)).toHaveLength(0)
+      db.exec("ROLLBACK")
+      await Bun.sleep(90)
+      expect(wakes(deps)).toHaveLength(1)
+    } finally {
+      writer.close()
+      resetWakeState(db)
+      db.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   for (const change of ["drain", "replace", "reset", "archive"] as const) {
     test(`rate-limit retry respects ${change}`, async () => {
       sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "one" })
